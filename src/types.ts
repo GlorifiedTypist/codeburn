@@ -145,6 +145,10 @@ export type ParsedApiCall = {
   /// across the parser/cache boundary. Aggregates roll the estimated portion up
   /// as `estimatedCostUSD`; it is display/metadata only and never changes totals.
   isEstimated?: boolean
+  /// True when the provider is plan-included (config `planIncludedProviders` or
+  /// CODEBURN_PLAN_INCLUDED). `costUSD` is forced to 0 and the list-price
+  /// counterfactual is recorded in `savingsUSD`.
+  planIncluded?: boolean
   /// Lines added/removed by this call's edits, counted from tool-result diffs
   /// (Claude: `toolUseResult.structuredPatch`). Numbers only, never patch text;
   /// omitted when zero. Rich-session-capture (capture-only; no report yet).

@@ -13,13 +13,22 @@
 // Grok Bot keeps its own copy of the same Cursor session in Electron safe
 // storage, which CodeBurn never decrypts (see src/quota/codex.ts), so this
 // reading is only the app's reading when the IDE is signed into the account
-// Grok Bot uses. Without a usable IDE session the Cursor CLI's login
-// (`cursor-agent`, see cursor.ts) is used the same way, with the same caveat.
+// Grok Bot uses. Without a usable IDE session the Cursor session Grok Build
+// keeps in its own auth.json is preferred, then the older Cursor CLI login
+// (`cursor-agent`) — both read-only, with the same caveat.
 import { existsSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-import { cliLoaderFor, cursorAccessTokenFromDatabase, cursorDatabasePath, resolveCursorAccessToken } from './cursor.js'
+import {
+  cursorAccessTokenFromDatabase,
+  cursorCredentialLoadersFor,
+  cursorDatabasePath,
+  cursorLoginExpiredMessage,
+  resolveCursorAccessTokenDetailed,
+  type CursorFileToken,
+  type CursorResolvedToken,
+} from './cursor.js'
 import { quotaRequestSignal, sanitizeError } from './security.js'
 import type { QuotaProvider, QuotaWindow } from './types.js'
 
@@ -27,6 +36,7 @@ const USAGE_ENDPOINT = 'https://api2.cursor.sh/aiserver.v1.DashboardService/GetS
 const WINDOW_LABEL = 'Weekly usage'
 const SOURCE_FOOTER = ['Source: Cursor dashboard (the account the Cursor app is signed into)']
 const CLI_SOURCE_FOOTER = ['Source: Cursor dashboard (the account the Cursor CLI is signed into)']
+const GROK_SOURCE_FOOTER = ['Source: Cursor dashboard (the account Grok Build is signed into)']
 const SIGNED_OUT_FOOTER = ['Sign in to the Cursor app (or cursor-agent) with the account Grok Bot uses, then click Retry.']
 const REJECTED_FOOTER = ['Cursor rejected the current app session. Sign in again, then click Retry.']
 const UNREADABLE_FOOTER = ["Could not read the Cursor app's local session data. Quit and reopen Cursor, then click Retry."]
@@ -58,6 +68,10 @@ export type GrokbotQuotaDeps = {
   loadAccessToken: (databasePath: string) => Promise<string | null>
   /** Resolves the Cursor CLI's access token; used only without a usable app session. */
   loadCliAccessToken: () => Promise<string | null>
+  /** Resolves the Cursor OIDC session in Grok Build's auth.json. */
+  loadGrokAccessToken?: () => Promise<CursorFileToken | null>
+  /** CLI token with file provenance; preferred over the bare string loader. */
+  loadCliAccessTokenDetails?: () => Promise<CursorFileToken | null>
   now: () => number
 }
 
@@ -66,7 +80,7 @@ function defaultDeps(): GrokbotQuotaDeps {
     fetch: globalThis.fetch,
     databasePath: cursorDatabasePath(),
     loadAccessToken: cursorAccessTokenFromDatabase,
-    loadCliAccessToken: cliLoaderFor({}),
+    ...cursorCredentialLoadersFor({}),
     now: Date.now,
   }
 }
@@ -117,10 +131,10 @@ export type GrokbotQuotaResult = { quota: QuotaProvider; retryAfterSeconds?: num
 export async function fetchGrokbotQuota(
   options: Partial<GrokbotQuotaDeps> & { signal?: AbortSignal } = {},
 ): Promise<GrokbotQuotaResult> {
-  const deps = { ...defaultDeps(), ...options, loadCliAccessToken: cliLoaderFor(options) }
-  let resolved: Awaited<ReturnType<typeof resolveCursorAccessToken>>
+  const deps = { ...defaultDeps(), ...options, ...cursorCredentialLoadersFor(options) }
+  let resolved: CursorResolvedToken | null
   try {
-    resolved = await resolveCursorAccessToken(deps, deps.now())
+    resolved = await resolveCursorAccessTokenDetailed(deps, deps.now())
   } catch (error) {
     // Cursor holding a write lock, or a database this build cannot open, is a
     // local condition that clears itself; never a signed-out user.
@@ -128,6 +142,8 @@ export async function fetchGrokbotQuota(
     return { quota: empty('transientFailure', UNREADABLE_FOOTER) }
   }
   if (!resolved) return { quota: empty('disconnected', SIGNED_OUT_FOOTER) }
+  const expiredMessage = cursorLoginExpiredMessage(resolved, deps.now())
+  if (expiredMessage) return { quota: empty('terminalFailure', [expiredMessage]) }
   const token = resolved.token
 
   try {
@@ -164,6 +180,7 @@ export async function fetchGrokbotQuota(
     if (decoded === 'noAllowance') return { quota: empty('terminalFailure', NO_ALLOWANCE_FOOTER) }
     if (decoded === null) return { quota: empty('transientFailure', PARSE_FOOTER) }
     if (resolved.source === 'cli') return { quota: { ...decoded, footerLines: CLI_SOURCE_FOOTER } }
+    if (resolved.source === 'grok') return { quota: { ...decoded, footerLines: GROK_SOURCE_FOOTER } }
     return { quota: decoded }
   } catch (error) {
     console.warn(`Grok Bot quota unavailable: ${sanitizeError(error)}`)

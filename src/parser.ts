@@ -6,7 +6,7 @@ import { performance } from 'node:perf_hooks'
 import { basename, dirname, join, resolve, sep } from 'path'
 import { FS_SCAN_CONCURRENCY, mapWithConcurrency, readSessionLines } from './fs-utils.js'
 import { deepSeekUsdBillFactor } from './peak-hours.js'
-import { billableOutputTokens, calculateCost, calculateLocalModelSavings, getShortModelName, modelRowKey, pricingModelAt, isProxiedPath, getProxyPathsConfigHash, getModelAliasesConfigHash, getPriceOverridesConfigHash, getLocalModelSavingsConfigHash, recordedCostFallback, getModelRoute, isStandInPricedAt } from './models.js'
+import { billableOutputTokens, calculateCost, calculateLocalModelSavings, getShortModelName, modelRowKey, pricingModelAt, isProxiedPath, getProxyPathsConfigHash, getModelAliasesConfigHash, getPriceOverridesConfigHash, getLocalModelSavingsConfigHash, getPlanIncludedProvidersConfigHash, isPlanIncludedProvider, recordedCostFallback, getModelRoute, isStandInPricedAt } from './models.js'
 import { resolveSubagentAttribution, sessionIdentity } from './sessions-report.js'
 import { applyCodexSessionNames } from './codex-session-index.js'
 import { normalizeContentBlocks, flatSlice, flatString } from './content-utils.js'
@@ -1342,6 +1342,21 @@ function applyLocalModelSavings(call: ParsedApiCall): ParsedApiCall {
   }
 }
 
+/// Plan-included providers (config `planIncludedProviders`, env
+/// CODEBURN_PLAN_INCLUDED) are already paid for by a subscription. Keep every
+/// token, call and session count, force `costUSD` to $0, and keep the list
+/// price in the existing counterfactual `savingsUSD` field. Applied after
+/// local-model savings so a local-savings mapping still wins for its own calls.
+function applyPlanIncludedProvider(call: ParsedApiCall): ParsedApiCall {
+  if (!isPlanIncludedProvider(call.provider) || call.costUSD <= 0) return call
+  return {
+    ...call,
+    costUSD: 0,
+    savingsUSD: (call.savingsUSD ?? 0) + call.costUSD,
+    planIncluded: true,
+  }
+}
+
 // ── Rich Session Capture (Claude) ──────────────────────────────────────
 //
 // Parse-time extraction of edit sizes, interruptions, error counts, git branch,
@@ -1562,7 +1577,7 @@ export function parseApiCall(entry: JournalEntry, toolResultMeta?: Map<string, T
     }
   }
 
-  return applyLocalModelSavings({
+  return applyPlanIncludedProvider(applyLocalModelSavings({
     provider: 'claude',
     model: msg.model,
     usage: tokens,
@@ -1585,7 +1600,7 @@ export function parseApiCall(entry: JournalEntry, toolResultMeta?: Map<string, T
     ...(interrupted ? { interrupted: true } : {}),
     ...(userModified ? { userModified: true } : {}),
     ...(toolErrors ? { toolErrors } : {}),
-  })
+  }))
 }
 
 /// Claude Code's advisor tool (/advisor) escalates hard decisions to a stronger
@@ -1635,7 +1650,7 @@ export function parseAdvisorCalls(entry: JournalEntry): ParsedApiCall[] {
       'claude',
     ) * deepSeekUsdBillFactor('claude', model, entry.timestamp)
 
-    calls.push(applyLocalModelSavings({
+    calls.push(applyPlanIncludedProvider(applyLocalModelSavings({
       provider: 'claude',
       model,
       usage: tokens,
@@ -1651,7 +1666,7 @@ export function parseAdvisorCalls(entry: JournalEntry): ParsedApiCall[] {
       bashCommands: [],
       deduplicationKey: `${baseKey}:advisor:${index}`,
       cacheCreationOneHourTokens: cacheCreation.oneHourTokens || undefined,
-    }))
+    })))
   }
   return calls
 }
@@ -3022,7 +3037,7 @@ function cachedCallToApiCall(call: CachedCall): ParsedApiCall {
     u.cacheCreationInputTokens, u.cacheReadInputTokens,
     u.webSearchRequests, call.speed, u.cacheCreationOneHourTokens, call.provider,
   ) * deepSeekUsdBillFactor(call.provider, pricingModel, call.timestamp, call.route)
-  return applyLocalModelSavings({
+  return applyPlanIncludedProvider(applyLocalModelSavings({
     provider: call.provider,
     model: call.model,
     usage: {
@@ -3058,7 +3073,7 @@ function cachedCallToApiCall(call: CachedCall): ParsedApiCall {
     ...(call.supplementaryAccounting || isHermesObservationKey(call.deduplicationKey)
       ? { supplementaryAccounting: true }
       : {}),
-  })
+  }))
 }
 
 // NOT memoizable as it stands, though it looks pure and is the obvious next
@@ -5025,7 +5040,7 @@ function cacheKey(dateRange: DateRange | undefined, providerFilter: string | und
   // background fill that follows it moments later. Absent outside the scope, so
   // every non-cold-start key is byte-identical to what it was.
   const floor = firstPaintFloorMs === null ? '' : `:paint${firstPaintFloorMs}`
-  return `${s}:${providerFilter ?? 'all'}:${claudeRoots}:${getProxyPathsConfigHash()}:${getModelAliasesConfigHash()}:${getPriceOverridesConfigHash()}:${getLocalModelSavingsConfigHash()}${floor}`
+  return `${s}:${providerFilter ?? 'all'}:${claudeRoots}:${getProxyPathsConfigHash()}:${getModelAliasesConfigHash()}:${getPriceOverridesConfigHash()}:${getLocalModelSavingsConfigHash()}:${getPlanIncludedProvidersConfigHash()}${floor}`
 }
 
 export function clearSessionCache(): void {

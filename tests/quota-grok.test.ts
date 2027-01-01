@@ -49,6 +49,18 @@ describe('Grok Build credential discovery', () => {
     expect(grokAuthPath({}, '/home/dev')).toBe(path.join('/home/dev', '.grok', 'auth.json'))
   })
 
+  it('prefers CODEBURN_GROK_AUTH_FILE over the config value and GROK_HOME', () => {
+    expect(grokAuthPath(
+      { CODEBURN_GROK_AUTH_FILE: '/sandbox/auth.json', GROK_HOME: '/tmp/grok' },
+      '/home/dev',
+      '/config/auth.json',
+    )).toBe('/sandbox/auth.json')
+    expect(grokAuthPath({ GROK_HOME: '/tmp/grok' }, '/home/dev', '~/configured/auth.json'))
+      .toBe('/home/dev/configured/auth.json')
+    expect(grokAuthPath({ CODEBURN_GROK_AUTH_FILE: '~/sandbox/auth.json' }, '/home/dev'))
+      .toBe('/home/dev/sandbox/auth.json')
+  })
+
   it('prefers the current OIDC login over the older sign-in one', () => {
     const credential = decodeGrokCredential(JSON.stringify(authFile))
     expect(credential).toEqual({
@@ -143,6 +155,9 @@ describe('Grok Build quota fetch', () => {
     const result = await fetchGrokQuota({ credentialPath, now: () => NOW, fetch: neverFetch })
     expect(result.quota.connection).toBe('terminalFailure')
     expect(result.quota.footerLines[0]).toContain('has expired')
+    expect(result.quota.footerLines[0]).toContain(credentialPath)
+    expect(result.quota.footerLines[0]).toContain('grok login')
+    expect(result.quota.footerLines[0]).not.toContain('synthetic-oidc-token')
   })
 
   it('reports an unreadable login file as terminal and never fetches', async () => {
@@ -152,6 +167,7 @@ describe('Grok Build quota fetch', () => {
     const result = await fetchGrokQuota({ credentialPath, now: () => NOW, fetch: neverFetch })
     expect(result.quota.connection).toBe('terminalFailure')
     expect(result.quota.footerLines[0]).toContain("Could not read Grok Build's local login")
+    expect(result.quota.footerLines[0]).toContain(credentialPath)
   })
 
   it('maps the HTTP failures the way the menubar classifies them', async () => {
@@ -165,6 +181,7 @@ describe('Grok Build quota fetch', () => {
 
     expect((await respond(401)).quota.connection).toBe('terminalFailure')
     expect((await respond(403)).quota.footerLines[0]).toContain('rejected the current Grok Build login')
+    expect((await respond(403)).quota.footerLines[0]).toContain(credentialPath)
     const limited = await respond(429, { 'Retry-After': '75' })
     expect(limited.quota.rateLimited).toBe(true)
     expect(limited.retryAfterSeconds).toBe(75)
