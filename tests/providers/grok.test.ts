@@ -1,7 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import { mkdtemp, mkdir, writeFile, rm } from 'fs/promises'
+import { mkdtemp, mkdir, writeFile, rm, cp, readFile } from 'fs/promises'
 import { join } from 'path'
 import { tmpdir } from 'os'
+import { fileURLToPath } from 'url'
 
 import { createGrokProvider } from '../../src/providers/grok.js'
 import { calculateCost } from '../../src/models.js'
@@ -594,6 +595,181 @@ describe('grok provider - unified log', () => {
 
   it('discovers nothing extra when there is no unified log', async () => {
     expect(await createGrokProvider(join(tmpDir, 'sessions')).discoverSessions()).toEqual([])
+  })
+})
+
+describe('grok provider - Grok Build 2.0 agent-host layout', () => {
+  const fixtureHome = fileURLToPath(new URL('../fixtures/grok-build-2', import.meta.url))
+  const SID_OK = '019edf9c-0000-7000-8000-00000000b001'
+  const SID_MISSING = '019edf9c-0000-7000-8000-00000000b002'
+  const SID_ZERO = '019edf9c-0000-7000-8000-00000000b003'
+  const SID_MULTI = '019edf9c-0000-7000-8000-00000000b004'
+  const SID_SHARED = '019edf9c-0000-7000-8000-00000000a002'
+  const SID_LEGACY = '019edf9c-0000-7000-8000-00000000a001'
+
+  async function parseHome(home: string) {
+    const provider = createGrokProvider(join(home, 'sessions'))
+    const calls: ParsedProviderCall[] = []
+    const seen = new Set<string>()
+    for (const source of await provider.discoverSessions()) {
+      for await (const call of provider.createSessionParser(source, seen).parse()) calls.push(call)
+    }
+    return { provider, calls }
+  }
+
+  it('discovers both layouts and de-duplicates a shared session id', async () => {
+    const provider = createGrokProvider(join(fixtureHome, 'sessions'))
+    const sources = await provider.discoverSessions()
+    const paths = sources.map(source => source.path)
+    expect(paths.some(path => path.endsWith(`${SID_OK}/usage.json`) || path.endsWith(`${SID_OK}\\usage.json`))).toBe(true)
+    expect(paths.some(path => path.includes(SID_LEGACY) && path.endsWith('updates.jsonl'))).toBe(true)
+    expect(paths.some(path => path.includes(SID_SHARED) && path.endsWith('updates.jsonl'))).toBe(false)
+    expect(paths.some(path => path.includes(SID_SHARED) && path.endsWith('usage.json'))).toBe(true)
+    expect(paths.some(path => path.includes(SID_MISSING))).toBe(false)
+    expect(sources.find(source => source.path.includes(SID_OK))!.project).toBe('agent-project')
+  })
+
+  it('skips a session with no usage.json and a session whose turns are all zeros', async () => {
+    const { calls } = await parseHome(fixtureHome)
+    expect(calls.some(call => call.sessionId === SID_MISSING)).toBe(false)
+    expect(calls.some(call => call.sessionId === SID_ZERO)).toBe(false)
+  })
+
+  it('emits one call per turn per model, skips zero turns, and splits cache and reasoning', async () => {
+    const { calls } = await parseHome(fixtureHome)
+    const ok = calls.filter(call => call.sessionId === SID_OK)
+    expect(ok).toHaveLength(2)
+    expect(ok.map(call => call.model)).toEqual(['default', 'gpt-6.3-astra'])
+    expect(ok.map(call => call.timestamp)).toEqual([
+      '2026-12-30T10:00:00.000000000+00:00',
+      '2026-12-31T11:00:00.000000000+00:00',
+    ])
+    expect(ok[0]).toMatchObject({
+      inputTokens: 350, // 1000 - 600 - 50
+      cacheReadInputTokens: 600,
+      cacheCreationInputTokens: 50,
+      outputTokens: 50, // 80 - 30 reasoning
+      reasoningTokens: 30,
+      project: 'agent-project',
+      projectPath: '/Users/test/agent-project',
+      userMessage: 'Agent host session',
+      costIsEstimated: false,
+      costUSD: 0, // `default` is unpriced, same as any unknown Grok model
+    })
+    expect(ok[0]!.outputTokens + ok[0]!.reasoningTokens).toBe(80)
+    expect(ok[1]).toMatchObject({
+      inputTokens: 700, // 1500 - 800
+      cacheReadInputTokens: 800,
+      outputTokens: 60, // 100 - 40 reasoning
+      reasoningTokens: 40,
+      costUSD: 0, // gpt-6.3-astra is unpriced in the bundled tables
+    })
+  })
+
+  it('emits one call per model on a multi-model turn', async () => {
+    const { calls } = await parseHome(fixtureHome)
+    const multi = calls.filter(call => call.sessionId === SID_MULTI)
+    expect(multi).toHaveLength(2)
+    expect(multi.map(call => call.model).sort()).toEqual(['default', 'gpt-6.3-astra'])
+    const byModel = Object.fromEntries(multi.map(call => [call.model, call]))
+    expect(byModel['default']).toMatchObject({
+      inputTokens: 900,
+      cacheReadInputTokens: 100,
+      outputTokens: 90,
+      reasoningTokens: 10,
+      timestamp: '2026-12-31T13:00:00.000000000+00:00',
+      turnId: 'turn-multi-1',
+    })
+    expect(byModel['gpt-6.3-astra']).toMatchObject({
+      inputTokens: 1400, // 2000 - 500 - 100
+      cacheReadInputTokens: 500,
+      cacheCreationInputTokens: 100,
+      outputTokens: 180,
+      reasoningTokens: 20,
+    })
+  })
+
+  it('keeps a legacy-only session and prefers agent-host usage for a shared id', async () => {
+    const { calls } = await parseHome(fixtureHome)
+    const legacy = calls.filter(call => call.sessionId === SID_LEGACY)
+    expect(legacy).toHaveLength(1)
+    expect(legacy[0]!.model).toBe('grok-build')
+    expect(legacy[0]!.inputTokens).toBe(600)
+
+    const shared = calls.filter(call => call.sessionId === SID_SHARED)
+    expect(shared).toHaveLength(1)
+    expect(shared[0]!.deduplicationKey).toContain('grok:agent-host:')
+    expect(shared[0]!.inputTokens).toBe(7665724 - 7004928)
+    expect(shared[0]!.cacheReadInputTokens).toBe(7004928)
+    expect(shared[0]!.outputTokens).toBe(1000)
+    expect(shared[0]!.reasoningTokens).toBe(200)
+    expect(shared[0]!.project).toBe('shared-project')
+  })
+
+  it('falls back to grok when workspacePaths is empty', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'grok-agent-host-'))
+    try {
+      const sid = '019edf9c-0000-7000-8000-00000000b099'
+      const dir = join(home, 'agent-host', 'sessions', sid)
+      await mkdir(dir, { recursive: true })
+      await mkdir(join(home, 'sessions'), { recursive: true })
+      await writeFile(join(dir, 'usage.json'), JSON.stringify({
+        sessionId: sid,
+        updatedAt: '2026-12-31T15:00:00+00:00',
+        session: { primaryModelId: 'default' },
+        turns: [{
+          turnNumber: 1,
+          endedAt: '2026-12-31T15:00:00+00:00',
+          turnId: 't1',
+          inputTokens: 10,
+          outputTokens: 2,
+          cachedReadTokens: 0,
+          cacheCreationTokens: 0,
+          reasoningTokens: 0,
+          modelUsage: { default: { inputTokens: 10, outputTokens: 2, cachedReadTokens: 0, cacheCreationTokens: 0, reasoningTokens: 0 } },
+        }],
+      }))
+      await writeFile(join(dir, 'meta.json'), JSON.stringify({
+        sessionId: sid,
+        title: 'No workspace',
+        workspacePaths: [],
+      }))
+      const { calls } = await parseHome(home)
+      expect(calls).toHaveLength(1)
+      expect(calls[0]!.project).toBe('grok')
+    } finally {
+      await rm(home, { recursive: true, force: true })
+    }
+  })
+
+  it('reports agent-host sessions in probeRoots', async () => {
+    const provider = createGrokProvider(join(fixtureHome, 'sessions'))
+    expect(await provider.probeRoots!()).toEqual([
+      { path: join(fixtureHome, 'sessions'), label: 'sessions' },
+      { path: join(fixtureHome, 'agent-host', 'sessions'), label: 'agent-host sessions' },
+      { path: join(fixtureHome, 'logs', 'unified.jsonl'), label: 'unified log' },
+    ])
+  })
+
+  it('re-reads usage.json after it is rewritten', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'grok-agent-host-rewrite-'))
+    try {
+      await cp(fixtureHome, home, { recursive: true })
+      const usagePath = join(home, 'agent-host', 'sessions', SID_OK, 'usage.json')
+      const before = await parseHome(home)
+      expect(before.calls.find(call => call.sessionId === SID_OK && call.model === 'default')!.inputTokens).toBe(350)
+
+      const usage = JSON.parse(await readFile(usagePath, 'utf8')) as {
+        turns: Array<{ modelUsage: { default?: { inputTokens: number } } }>
+      }
+      usage.turns[0]!.modelUsage.default!.inputTokens = 1100
+      await writeFile(usagePath, JSON.stringify(usage))
+
+      const after = await parseHome(home)
+      expect(after.calls.find(call => call.sessionId === SID_OK && call.model === 'default')!.inputTokens).toBe(450)
+    } finally {
+      await rm(home, { recursive: true, force: true })
+    }
   })
 })
 

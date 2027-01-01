@@ -1,0 +1,11 @@
+{
+  "createdAtMs": 1798624800000,
+  "isArchived": false,
+  "latestRootBlobIdHex": "abc",
+  "origin": "cli",
+  "schemaVersion": 1,
+  "sessionId": "019edf9c-0000-7000-8000-00000000b001",
+  "title": "Agent host session",
+  "updatedAtMs": 1798715100000,
+  "workspacePaths": ["/Users/test/agent-project"]
+}

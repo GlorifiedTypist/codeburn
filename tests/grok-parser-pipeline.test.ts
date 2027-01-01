@@ -307,4 +307,65 @@ describe('Grok parser through the session-cache pipeline', () => {
     expect(rotated.apiCalls).toBe(1)
     expect(rotated.turns[0]!.assistantCalls[0]!.deduplicationKey).not.toContain('unified')
   })
+
+  it('reads agent-host usage.json turns and re-parses when the file is rewritten', async () => {
+    const uuid = '019edf9c-0000-7000-8000-00000000c001'
+    const dir = join(GROK_HOME, 'agent-host', 'sessions', uuid)
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, 'meta.json'), JSON.stringify({
+      sessionId: uuid,
+      title: 'pipeline agent-host',
+      workspacePaths: ['/Users/test/grok-pipeline'],
+      createdAtMs: 1798624800000,
+      updatedAtMs: 1798628400000,
+    }))
+    await writeFile(join(dir, 'grok-session-model'), 'grok-build\n')
+    const usagePath = join(dir, 'usage.json')
+    const writeUsage = async (input: number) => {
+      await writeFile(usagePath, JSON.stringify({
+        sessionId: uuid,
+        updatedAt: '2026-12-31T16:00:00.000000000+00:00',
+        session: { primaryModelId: 'grok-build' },
+        turns: [{
+          turnNumber: 1,
+          endedAt: '2026-12-30T16:00:00.000000000+00:00',
+          turnId: 'pipeline-agent-turn',
+          inputTokens: input,
+          outputTokens: 100,
+          cachedReadTokens: 400,
+          cacheCreationTokens: 0,
+          reasoningTokens: 20,
+          modelUsage: {
+            'grok-build': {
+              inputTokens: input,
+              outputTokens: 100,
+              cachedReadTokens: 400,
+              cacheCreationTokens: 0,
+              reasoningTokens: 20,
+            },
+          },
+        }],
+      }))
+    }
+
+    await writeUsage(1000)
+    const cold = (await parseGrokSessions())[0]!
+    const coldCall = cold.turns[0]!.assistantCalls[0]!
+    expect(cold.apiCalls).toBe(1)
+    expect(coldCall.usage.inputTokens).toBe(600)
+    expect(coldCall.usage.outputTokens).toBe(80)
+    expect(coldCall.usage.reasoningTokens).toBe(20)
+    expect(coldCall.timestamp).toBe('2026-12-30T16:00:00.000000000+00:00')
+    expect(coldCall.costUSD).toBeCloseTo(calculateCost('grok-build', 600, 100, 0, 400, 0), 12)
+
+    clearSessionCache()
+    const warm = (await parseGrokSessions())[0]!
+    expect(warm.turns[0]!.assistantCalls[0]!.usage.inputTokens).toBe(600)
+
+    await writeUsage(14000)
+    clearSessionCache()
+    const rewritten = (await parseGrokSessions())[0]!
+    expect(rewritten.turns[0]!.assistantCalls[0]!.usage.inputTokens).toBe(13600)
+    expect(rewritten.turns[0]!.assistantCalls[0]!.costUSD).toBeCloseTo(calculateCost('grok-build', 13600, 100, 0, 400, 0), 12)
+  })
 })

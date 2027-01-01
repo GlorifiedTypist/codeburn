@@ -1,0 +1,11 @@
+{
+  "createdAtMs": 1798725600000,
+  "isArchived": false,
+  "latestRootBlobIdHex": "sss",
+  "origin": "cli",
+  "schemaVersion": 1,
+  "sessionId": "019edf9c-0000-7000-8000-00000000a002",
+  "title": "Shared session id",
+  "updatedAtMs": 1798725600000,
+  "workspacePaths": ["/Users/test/shared-project"]
+}

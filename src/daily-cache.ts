@@ -376,7 +376,13 @@ import type { DateRange, ProjectSummary } from './types.js'
 // no-zstd Node adopts any file at its own number, and after this release zstd
 // Nodes will have written v77 files next to it. Raise the Node floor to 22.15
 // and drop the fallback before the next bump.
-export const DAILY_CACHE_VERSION = zstdSupported ? 77 : 76
+// v78: Grok Build 2.0 agent-host sessions under agent-host/sessions/<uuid>/
+// are read. Days finalized while those sessions were skipped re-derive. A
+// session that also exists in the legacy layout or unified log is counted
+// from usage.json turns, so a day's grok call count can rise or fall and grok
+// joins PENDING_REDERIVE_PROVIDER_VERSIONS at 78. The zstd/no-zstd split stays
+// (78 vs 77) so a Node without zstd never claims a zstd Node's v78 file.
+export const DAILY_CACHE_VERSION = zstdSupported ? 78 : 77
 const MIN_SUPPORTED_VERSION = 28
 
 /// Providers whose per-day CALL COUNT means something different at
@@ -426,7 +432,9 @@ const PENDING_REDERIVE_PROVIDER_VERSIONS: Readonly<Record<string, number>> = {
   antigravity: 59,
   // 65: logged sessions moved from one rollup at last activity to per-request
   // calls at request time.
-  grok: 65,
+  // 78: agent-host usage.json turns replace a matching legacy or unified-log
+  // session, and each turn is dated at endedAt rather than last activity.
+  grok: 78,
   // 71: imported Cursor events replace the local estimates with fewer calls.
   cursor: 71,
 }
