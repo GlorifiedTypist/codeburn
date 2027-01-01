@@ -37,6 +37,43 @@ codeburn proxy-path ~/work/copilot-repo                       # subscription-cov
 
 `price-override` sets exact rates for any model (input, output, cache read, cache creation), useful for private deployments or models LiteLLM prices wrong. `model-savings` maps a free local model to a paid baseline: the local calls stay $0, and the dashboard shows what the same tokens would have cost on the baseline. `model-flat-rate` marks a subscription-billed product SKU so the unpriced warning stays quiet and `model-alias` is not suggested — aliasing those ids invents spend. `--remove` also opts out of a built-in SKU. `proxy-path` marks a project routed through a subscription-backed proxy (e.g. Claude Code over GitHub Copilot), so its API-rate cost is reported as subscription-covered and your net out-of-pocket stays honest. All four support `--list` and `--remove`.
 
+## Plan-included providers
+
+Some tools are signed in through a plan whose price is already paid, so their
+per-token list price is not money spent. Grok Build is one: it runs from the
+Cursor Premium plan's shared weekly limit. CodeBurn counts its tokens, calls
+and sessions normally, but its calls contribute `$0` to cost totals (status,
+menubar JSON, daily history, models, projects, reports and exports), and the
+list-price figure stays available separately in the existing `savingsUSD`
+field (the same counterfactual field local-model savings uses).
+
+The default list is `["grok"]`. Set it in
+`~/.config/codeburn/config.json`:
+
+```json
+{
+  "planIncludedProviders": ["grok"]
+}
+```
+
+`CODEBURN_PLAN_INCLUDED` (comma-separated provider ids, e.g.
+`CODEBURN_PLAN_INCLUDED=grok,dsh`) overrides the config file. Setting it to an
+empty string, or configuring `"planIncludedProviders": []`, restores the old
+list-price behaviour for every provider.
+
+## Quota login files
+
+The Cursor and Grok Bot quota rows read the Cursor OIDC session from Grok
+Build's `auth.json` first when it is present and not expired (Grok Build 2.0's
+`cs login` stores it under `cursor::session`). The Cursor app's own session and
+the older Cursor CLI `auth.json` remain fallbacks. The Grok Build quota row
+reads its own login from the same file.
+
+| Setting | Description |
+|---------|-------------|
+| `grokAuthFile` (config) / `CODEBURN_GROK_AUTH_FILE` (env) | Grok Build `auth.json` path. Env wins. Default: `$GROK_HOME/auth.json`, else `~/.grok/auth.json`. |
+| `cursorAuthFile` (config) / `CODEBURN_CURSOR_AUTH_FILE` (env) | Extra Cursor CLI `auth.json` to try before the XDG default. Env wins. |
+
 ## Environment variables
 
 Override data directories and paths.
@@ -59,4 +96,6 @@ Override data directories and paths.
 | `QWEN_DATA_DIR` | Override Qwen data directory (default: `~/.qwen/projects`) |
 | `VIBE_HOME` | Override Mistral Vibe home directory (default: `~/.vibe`) |
 | `WARP_DB_PATH` | Override Warp database path (default: Warp Stable, then Warp Preview) |
-
+| `CODEBURN_PLAN_INCLUDED` | Comma-separated provider ids counted as plan-included ($0 cost, list price kept in `savingsUSD`). Overrides `planIncludedProviders`; empty disables it. Default: `grok`. |
+| `CODEBURN_GROK_AUTH_FILE` | Override the Grok Build `auth.json` path used by the Cursor, Grok Bot and Grok Build quota rows. Overrides config `grokAuthFile` and `$GROK_HOME`. |
+| `CODEBURN_CURSOR_AUTH_FILE` | Override the Cursor CLI `auth.json` path tried for the Cursor and Grok Bot quota rows. Overrides config `cursorAuthFile`. |

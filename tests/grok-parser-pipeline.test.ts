@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { appendFile, mkdir, rm, writeFile } from 'fs/promises'
 import { join } from 'path'
 
-import { calculateCost } from '../src/models.js'
+import { calculateCost, setPlanIncludedProviders } from '../src/models.js'
 import { clearSessionCache, parseAllSessions } from '../src/parser.js'
 
 // `chooseAuthoritativeModel` branches on whether a modelUsage id resolves to a
@@ -128,6 +128,9 @@ async function parseGrokSessions() {
 
 beforeEach(async () => {
   clearSessionCache()
+  // This suite pins Grok Build's list-price parsing; the plan-included
+  // default (`grok` at $0) is covered by tests/plan-included-providers.test.ts.
+  setPlanIncludedProviders([])
   await rm(testRoot, { recursive: true, force: true })
   process.env['GROK_HOME'] = GROK_HOME
   process.env['CODEBURN_CACHE_DIR'] = CACHE_DIR

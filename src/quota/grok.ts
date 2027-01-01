@@ -18,12 +18,20 @@ import type { QuotaProvider, QuotaWindow } from './types.js'
 const BILLING_ENDPOINT = 'https://cli-chat-proxy.grok.com/v1/billing?format=credits'
 const SETTINGS_ENDPOINT = 'https://cli-chat-proxy.grok.com/v1/settings'
 const SOURCE_FOOTER = ['Source: Grok Build']
-const EXPIRED_FOOTER = ['The Grok Build login has expired. Run `grok login`, then click Retry.']
-const UNREADABLE_FOOTER = ["Could not read Grok Build's local login. Run `grok login` again, then click Retry."]
-const REJECTED_FOOTER = ['Grok rejected the current Grok Build login. Run `grok login`, then click Retry.']
 const RATE_LIMITED_FOOTER = ['Grok rate-limited the quota request.']
 const UNAVAILABLE_FOOTER = ['Grok quota is temporarily unavailable.']
 const PARSE_FOOTER = ['Grok returned an unrecognized quota response.']
+
+/** Every credential failure names the file the user has to log in to again. */
+function expiredFooter(credentialPath: string): string {
+  return `The Grok Build login in ${credentialPath} has expired. Run \`grok login\`, then click Retry.`
+}
+function unreadableFooter(credentialPath: string): string {
+  return `Could not read Grok Build's local login in ${credentialPath}. Run \`grok login\` again, then click Retry.`
+}
+function rejectedFooter(credentialPath: string): string {
+  return `Grok rejected the current Grok Build login in ${credentialPath}. Run \`grok login\`, then click Retry.`
+}
 
 export type GrokDeps = {
   fetch: typeof fetch
@@ -32,16 +40,37 @@ export type GrokDeps = {
   now: () => number
 }
 
-export function grokAuthPath(env: NodeJS.ProcessEnv = process.env, home: string = os.homedir()): string {
-  const configured = env['GROK_HOME']?.trim()
-  const grokHome = configured
-    ? (configured.startsWith('~') ? path.join(home, configured.slice(1)) : configured)
+/** Where Grok Build keeps its login: CODEBURN_GROK_AUTH_FILE, then the
+ *  `grokAuthFile` config value, then $GROK_HOME or ~/.grok. */
+export function grokAuthPath(
+  env: NodeJS.ProcessEnv = process.env,
+  home: string = os.homedir(),
+  configured?: string | null,
+): string {
+  const expand = (value: string) => value.startsWith('~/') ? path.join(home, value.slice(2)) : value
+  const override = env['CODEBURN_GROK_AUTH_FILE']?.trim()
+  if (override) return expand(override)
+  if (configured?.trim()) return expand(configured.trim())
+  const grokHomeOverride = env['GROK_HOME']?.trim()
+  const grokHome = grokHomeOverride
+    ? (grokHomeOverride.startsWith('~') ? path.join(home, grokHomeOverride.slice(1)) : grokHomeOverride)
     : path.join(home, '.grok')
   return path.join(grokHome, 'auth.json')
 }
 
 function defaultDeps(): GrokDeps {
   return { fetch: globalThis.fetch, credentialPath: grokAuthPath(), readFile: readSecureFile, now: Date.now }
+}
+
+async function configuredGrokAuthPath(): Promise<string> {
+  let configured: string | undefined
+  try {
+    const { readConfig } = await import('../config.js')
+    configured = (await readConfig()).grokAuthFile
+  } catch {
+    configured = undefined
+  }
+  return grokAuthPath(process.env, os.homedir(), configured)
 }
 
 function empty(connection: QuotaProvider['connection'], footerLines: string[] = []): QuotaProvider {
@@ -177,22 +206,29 @@ export type GrokResult = { quota: QuotaProvider; retryAfterSeconds?: number }
 
 export async function fetchGrokQuota(options: Partial<GrokDeps> & { signal?: AbortSignal } = {}): Promise<GrokResult> {
   const deps = { ...defaultDeps(), ...options }
+  if (options.credentialPath === undefined) deps.credentialPath = await configuredGrokAuthPath()
   try {
-    const raw = await deps.readFile(deps.credentialPath, 128 * 1024)
+    let raw: string | null
+    try {
+      raw = await deps.readFile(deps.credentialPath, 128 * 1024)
+    } catch (error) {
+      console.warn(`Grok quota unavailable: ${sanitizeError(error)}`)
+      return { quota: empty('terminalFailure', [unreadableFooter(deps.credentialPath)]) }
+    }
     if (!raw) return { quota: empty('disconnected') }
     const credential = decodeGrokCredential(raw)
-    if (credential === 'malformed') return { quota: empty('terminalFailure', UNREADABLE_FOOTER) }
+    if (credential === 'malformed') return { quota: empty('terminalFailure', [unreadableFooter(deps.credentialPath)]) }
     if (credential === null) return { quota: empty('disconnected') }
 
     const now = deps.now()
     if (credential.expiresAt !== null && credential.expiresAt <= now) {
-      return { quota: empty('terminalFailure', EXPIRED_FOOTER) }
+      return { quota: empty('terminalFailure', [expiredFooter(deps.credentialPath)]) }
     }
 
     const response = await deps.fetch(BILLING_ENDPOINT, {
       method: 'GET', signal: quotaRequestSignal(options.signal), headers: headers(credential.accessToken),
     })
-    if (response.status === 401 || response.status === 403) return { quota: empty('terminalFailure', REJECTED_FOOTER) }
+    if (response.status === 401 || response.status === 403) return { quota: empty('terminalFailure', [rejectedFooter(deps.credentialPath)]) }
     if (response.status === 429) {
       const header = response.headers.get('Retry-After')
       const seconds = header === null ? NaN : Number(header)

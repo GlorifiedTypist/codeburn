@@ -89,6 +89,16 @@ export type CodeburnConfig = {
   // Extra Cursor CLI auth.json to read for the Cursor / Grok Bot quota rows
   // (e.g. a sandboxed cursor-agent home). CODEBURN_CURSOR_AUTH_FILE wins.
   cursorAuthFile?: string
+  // Grok Build auth.json to read the Cursor OIDC session from for the Cursor
+  // and Grok Bot quota rows (and Grok Build's own quota row). Defaults to
+  // $GROK_HOME/auth.json or ~/.grok/auth.json. CODEBURN_GROK_AUTH_FILE wins.
+  grokAuthFile?: string
+  // Providers whose usage is included in a subscription/plan rather than billed
+  // per token. Their calls keep tokens, calls and sessions, but contribute $0
+  // to `cost`; the list-price counterfactual is kept separately in savingsUSD.
+  // Defaults to ["grok"]. CODEBURN_PLAN_INCLUDED (comma list) overrides it,
+  // and an empty list restores list-price costing for every provider.
+  planIncludedProviders?: string[]
 }
 
 // Read synchronously by the aggregator on every period build, so it is set

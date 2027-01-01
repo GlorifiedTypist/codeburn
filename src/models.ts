@@ -924,6 +924,55 @@ export function getLocalModelSavingsConfigHash(): string {
   return parts.join('\u0002')
 }
 
+// Providers whose usage a subscription plan already pays for (Grok Build runs
+// out of the Cursor Premium plan's shared weekly limit). Their calls keep every
+// token, call and session count, but their cost is $0; the list-price figure
+// stays available separately in the existing counterfactual `savingsUSD` field
+// (the same field local-model savings uses). Set during preAction from
+// `config.planIncludedProviders`; CODEBURN_PLAN_INCLUDED overrides it.
+export const DEFAULT_PLAN_INCLUDED_PROVIDERS: readonly string[] = ['grok']
+let userPlanIncludedProviders: string[] = [...DEFAULT_PLAN_INCLUDED_PROVIDERS]
+
+function normalizePlanIncludedProviders(providers: Iterable<string>): string[] {
+  const out: string[] = []
+  for (const provider of providers) {
+    if (typeof provider !== 'string') continue
+    const normalized = provider.trim().toLowerCase()
+    if (normalized && !out.includes(normalized)) out.push(normalized)
+  }
+  return out
+}
+
+function parsePlanIncludedEnv(value: string): string[] {
+  return normalizePlanIncludedProviders(value.split(','))
+}
+
+export function setPlanIncludedProviders(providers: Iterable<string> | undefined): void {
+  const list = typeof providers === 'string' ? providers.split(',') : providers
+  userPlanIncludedProviders = list === undefined
+    ? [...DEFAULT_PLAN_INCLUDED_PROVIDERS]
+    : normalizePlanIncludedProviders(list)
+}
+
+/// The effective list: CODEBURN_PLAN_INCLUDED (even when empty, which disables
+/// plan-included costing) wins over the configured list.
+export function getPlanIncludedProviders(): string[] {
+  const override = process.env['CODEBURN_PLAN_INCLUDED']
+  return override !== undefined
+    ? parsePlanIncludedEnv(override)
+    : [...userPlanIncludedProviders]
+}
+
+export function isPlanIncludedProvider(provider: string): boolean {
+  return typeof provider === 'string' && getPlanIncludedProviders().includes(provider.toLowerCase())
+}
+
+/// Stable hash of the effective list so every parse/daily/status cache can
+/// invalidate when the setting (or its env override) changes.
+export function getPlanIncludedProvidersConfigHash(): string {
+  return getPlanIncludedProviders().sort().join('\u0002')
+}
+
 // Subscription / flat-rate product SKUs. $0 is the correct cost; aliasing
 // them onto a per-token row fabricates spend (#968). Distinct from
 // model-savings (counterfactual local baseline) and from a zero-rate
