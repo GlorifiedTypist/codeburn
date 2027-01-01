@@ -40,7 +40,7 @@ For the architectural picture, see `../architecture.md`.
 | [Qwen](qwen.md) | JSONL | `src/providers/qwen.ts` | none |
 | [Quick Desktop](quickdesk.md) | EMF JSONL + SQLite | `src/providers/quickdesk.ts` | `tests/providers/quickdesk.test.ts` |
 | [Zerostack](zerostack.md) | JSON | `src/providers/zerostack.ts` | `tests/providers/zerostack.test.ts` |
-| [Grok Build](grok.md) | JSON/JSONL | `src/providers/grok.ts` | `tests/providers/grok.test.ts` |
+| [Grok Build](grok.md) | JSON/JSONL (legacy sessions + 2.0 agent-host) | `src/providers/grok.ts` | `tests/providers/grok.test.ts` |
 | [Grok Bot](grokbot.md) | JSON | `src/providers/grokbot.ts` | `tests/providers/grokbot.test.ts` |
 
 ### Lazy (loaded on first call)

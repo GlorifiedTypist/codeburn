@@ -7,12 +7,33 @@ import { calculateCost, getModelCosts, getShortModelName } from '../models.js'
 import { extractBashCommands } from '../bash-utils.js'
 import type { ProbeRoot, Provider, SessionSource, SessionParser, ParsedProviderCall } from './types.js'
 
-// Grok Build (xAI's coding CLI) stores one session per directory at
-// <grok-home>/sessions/<url-encoded-cwd>/<uuid>/, where grok-home is $GROK_HOME
-// or ~/.grok. Each session dir holds summary.json, signals.json, and the ACP
-// log updates.jsonl.
+// Grok Build (xAI's coding CLI) stores sessions under grok-home, which is
+// $GROK_HOME or ~/.grok.
 //
-// Newer Grok CLI versions append a `turn_completed` update with provider-recorded
+// Legacy CLI (1.x) writes one session per directory at
+// <grok-home>/sessions/<url-encoded-cwd>/<uuid>/, holding summary.json,
+// signals.json, and the ACP log updates.jsonl.
+//
+// Grok Build 2.0 (CLI 2.0.x, agent-host daemon) writes
+// <grok-home>/agent-host/sessions/<uuid>/ instead. Each dir holds usage.json
+// (session totals plus per-turn modelUsage), meta.json (title, workspacePaths),
+// grok-session-model (plain-text model id), and session.sqlite (unread).
+// Sessions without usage.json are skipped. Turns whose token fields are all
+// zero are skipped. Each remaining turn emits one call per model in
+// turns[].modelUsage, timestamped at endedAt, so today/week/month aggregation
+// can bucket by the turn's own day.
+//
+// Both layouts are discovered. A session id present in agent-host wins over
+// the same id in the legacy tree or in logs/unified.jsonl.
+//
+// Token semantics match the existing Grok authoritative path: inputTokens
+// includes cachedReadTokens (and cacheCreationTokens), so uncached input is
+// inputTokens - cachedReadTokens - cacheCreationTokens, clamped at 0 per
+// record. reasoningTokens is a subset of outputTokens; the parser emits
+// exclusive output plus reasoning so billableOutputTokens() reconstructs the
+// reported output and cost prices that output once.
+//
+// Newer Grok CLI 1.x versions append a `turn_completed` update with provider-recorded
 // input/output/cache/reasoning usage. That record is authoritative: cached reads
 // are part of input, and reasoning is a subset of output. Cache creation is
 // treated as another input subset by analogy because the record exposes no
@@ -28,6 +49,7 @@ import type { ProbeRoot, Provider, SessionSource, SessionParser, ParsedProviderC
 // with records there is read from the log, one call per request so the
 // long-context tier applies per request; its session dir is then skipped. Session
 // dirs only count for sessions the log no longer holds (rotated or truncated).
+// Agent-host usage.json wins over the log for the same session id.
 
 const toolNameMap: Record<string, string> = {
   bash: 'Bash',
@@ -49,9 +71,12 @@ const toolNameMap: Record<string, string> = {
   spawn_subagent: 'Agent',
 }
 
+function defaultGrokHome(): string {
+  return process.env['GROK_HOME'] ?? join(homedir(), '.grok')
+}
+
 function defaultSessionsDir(): string {
-  const home = process.env['GROK_HOME'] ?? join(homedir(), '.grok')
-  return join(home, 'sessions')
+  return join(defaultGrokHome(), 'sessions')
 }
 
 type GrokSummary = {
@@ -377,14 +402,275 @@ function hasPositiveTotals(totals: GrokTokenTotals): boolean {
     || totals.reasoning > 0
 }
 
-function createParser(source: SessionSource, seenKeys: Set<string>, unifiedLogPath: string): SessionParser {
+type GrokAgentHostMeta = {
+  sessionId?: unknown
+  title?: unknown
+  workspacePaths?: unknown
+  updatedAtMs?: unknown
+  createdAtMs?: unknown
+}
+
+type GrokAgentHostUsage = {
+  sessionId?: unknown
+  updatedAt?: unknown
+  session?: unknown
+  turns?: unknown
+}
+
+function usageValuesFromRecord(raw: Record<string, unknown>): GrokUsageValues {
+  return {
+    inputTokens: finiteNonNegative(raw['inputTokens']) ?? 0,
+    outputTokens: finiteNonNegative(raw['outputTokens']) ?? 0,
+    cacheReadTokens: finiteNonNegative(raw['cachedReadTokens']) ?? 0,
+    cacheCreationTokens: finiteNonNegative(raw['cacheCreationTokens']) ?? 0,
+    reasoningTokens: finiteNonNegative(raw['reasoningTokens']) ?? 0,
+  }
+}
+
+function isZeroUsage(usage: GrokUsageValues): boolean {
+  return usage.inputTokens === 0
+    && usage.outputTokens === 0
+    && usage.cacheReadTokens === 0
+    && usage.cacheCreationTokens === 0
+    && usage.reasoningTokens === 0
+}
+
+function usableTimestamp(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.length === 0) return undefined
+  return Number.isNaN(Date.parse(value)) ? undefined : value
+}
+
+function timestampFromMs(value: unknown): string | undefined {
+  const ms = finiteNonNegative(value)
+  if (ms === undefined) return undefined
+  const date = new Date(ms)
+  return Number.isNaN(date.getTime()) ? undefined : date.toISOString()
+}
+
+function firstWorkspacePath(meta: GrokAgentHostMeta | null): string | undefined {
+  const paths = meta?.workspacePaths
+  if (!Array.isArray(paths)) return undefined
+  for (const path of paths) {
+    if (typeof path === 'string' && path.length > 0) return path
+  }
+  return undefined
+}
+
+function recordedSessionId(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined
+}
+
+async function readPlainModelId(path: string): Promise<string | undefined> {
+  const content = await readSessionFile(path)
+  if (content === null) return undefined
+  const model = content.trim()
+  return model.length > 0 ? model : undefined
+}
+
+function fallbackAgentHostModel(
+  turn: Record<string, unknown>,
+  session: Record<string, unknown> | null,
+  fileModel: string | undefined,
+): string {
+  if (typeof turn['primaryModelId'] === 'string' && turn['primaryModelId'].length > 0) {
+    return turn['primaryModelId']
+  }
+  if (fileModel) return fileModel
+  if (session && typeof session['primaryModelId'] === 'string' && session['primaryModelId'].length > 0) {
+    return session['primaryModelId']
+  }
+  return 'grok-build'
+}
+
+function emitAgentHostCall(opts: {
+  source: SessionSource
+  seenKeys: Set<string>
+  sessionId: string
+  turnKey: string
+  model: string
+  usage: GrokUsageValues
+  timestamp: string
+  userMessage: string
+  project: string
+  projectPath: string | undefined
+  turnId: string
+  costIsEstimated: boolean
+}): ParsedProviderCall | null {
+  const totals = emptyTokenTotals()
+  addUsageToTotals(totals, opts.usage)
+  if (!hasPositiveTotals(totals)) return null
+
+  const deduplicationKey = `grok:agent-host:${opts.sessionId}:${opts.turnKey}:${opts.model}`
+  if (opts.seenKeys.has(deduplicationKey)) return null
+  opts.seenKeys.add(deduplicationKey)
+
+  const reasoningTokens = totals.reasoning
+  return {
+    provider: opts.source.provider,
+    model: opts.model,
+    inputTokens: totals.input,
+    outputTokens: totals.output - reasoningTokens,
+    cacheCreationInputTokens: totals.cacheCreation,
+    cacheReadInputTokens: totals.cacheRead,
+    cachedInputTokens: totals.cacheRead,
+    reasoningTokens,
+    webSearchRequests: 0,
+    costUSD: calculateCost(
+      opts.model,
+      totals.input,
+      totals.output,
+      totals.cacheCreation,
+      totals.cacheRead,
+      0,
+    ),
+    costIsEstimated: opts.costIsEstimated,
+    tools: [],
+    bashCommands: [],
+    timestamp: opts.timestamp,
+    speed: 'standard',
+    deduplicationKey,
+    userMessage: opts.userMessage,
+    sessionId: opts.sessionId,
+    project: opts.project,
+    projectPath: opts.projectPath,
+    turnId: opts.turnId,
+  }
+}
+
+function createAgentHostParser(source: SessionSource, seenKeys: Set<string>): SessionParser {
+  return {
+    async *parse(): AsyncGenerator<ParsedProviderCall> {
+      const dir = dirname(source.path)
+      const usage = await readJson<GrokAgentHostUsage>(source.path)
+      if (!usage) return
+
+      const meta = await readJson<GrokAgentHostMeta>(join(dir, 'meta.json'))
+      const fileModel = await readPlainModelId(join(dir, 'grok-session-model'))
+      const sessionId = recordedSessionId(usage.sessionId)
+        ?? recordedSessionId(meta?.sessionId)
+        ?? basename(dir)
+      const workspace = firstWorkspacePath(meta)
+      const project = workspace ? basename(workspace) : (source.project || 'grok')
+      const title = typeof meta?.title === 'string' ? meta.title : ''
+      const session = isRecord(usage.session) ? usage.session : null
+      const turns = Array.isArray(usage.turns) ? usage.turns : []
+      const fallbackTimestamp = usableTimestamp(usage.updatedAt)
+        ?? timestampFromMs(meta?.updatedAtMs)
+        ?? timestampFromMs(meta?.createdAtMs)
+        ?? ''
+
+      let emitted = 0
+      for (const [index, rawTurn] of turns.entries()) {
+        if (!isRecord(rawTurn)) continue
+        const turnUsage = usageValuesFromRecord(rawTurn)
+        const modelUsage = readModelUsage(rawTurn)
+        const turnHasModelUsage = [...modelUsage.values()].some(values => !isZeroUsage(values))
+        if (isZeroUsage(turnUsage) && !turnHasModelUsage) continue
+
+        const turnNumber = finiteNonNegative(rawTurn['turnNumber']) ?? index + 1
+        const turnKey = recordedSessionId(rawTurn['turnId']) ?? `turn-${turnNumber}`
+        const timestamp = usableTimestamp(rawTurn['endedAt']) ?? fallbackTimestamp
+        const userMessage = emitted === 0 ? title : ''
+
+        if (turnHasModelUsage) {
+          for (const [modelId, values] of modelUsage) {
+            if (isZeroUsage(values)) continue
+            const call = emitAgentHostCall({
+              source,
+              seenKeys,
+              sessionId,
+              turnKey,
+              model: modelId,
+              usage: values,
+              timestamp,
+              userMessage: emitted === 0 ? title : '',
+              project,
+              projectPath: workspace,
+              turnId: turnKey,
+              costIsEstimated: false,
+            })
+            if (!call) continue
+            emitted++
+            yield call
+          }
+          continue
+        }
+
+        const model = fallbackAgentHostModel(rawTurn, session, fileModel)
+        const call = emitAgentHostCall({
+          source,
+          seenKeys,
+          sessionId,
+          turnKey,
+          model,
+          usage: turnUsage,
+          timestamp,
+          userMessage,
+          project,
+          projectPath: workspace,
+          turnId: turnKey,
+          costIsEstimated: model === 'grok-build' && !fileModel && rawTurn['primaryModelId'] === undefined,
+        })
+        if (!call) continue
+        emitted++
+        yield call
+      }
+    },
+  }
+}
+
+async function discoverAgentHostSessions(agentHostDir: string): Promise<{ sources: SessionSource[]; sessionIds: Set<string> }> {
+  const sources: SessionSource[] = []
+  const sessionIds = new Set<string>()
+
+  let names: string[]
+  try {
+    names = await readdir(agentHostDir)
+  } catch {
+    return { sources, sessionIds }
+  }
+
+  const sessions = await mapWithConcurrency(names, FS_SCAN_CONCURRENCY, async name => {
+    const sessionPath = join(agentHostDir, name)
+    const sessionStat = await stat(sessionPath).catch(() => null)
+    if (!sessionStat?.isDirectory()) return null
+    const usagePath = join(sessionPath, 'usage.json')
+    const usageStat = await stat(usagePath).catch(() => null)
+    if (!usageStat?.isFile()) return null
+
+    const usage = await readJson<GrokAgentHostUsage>(usagePath)
+    const meta = await readJson<GrokAgentHostMeta>(join(sessionPath, 'meta.json'))
+    const workspace = firstWorkspacePath(meta)
+    const ids = [name, recordedSessionId(usage?.sessionId), recordedSessionId(meta?.sessionId)]
+      .filter((id): id is string => typeof id === 'string' && id.length > 0)
+    return {
+      source: {
+        path: usagePath,
+        project: workspace ? basename(workspace) : 'grok',
+        provider: 'grok',
+      } as SessionSource,
+      ids,
+    }
+  })
+
+  for (const session of sessions) {
+    if (!session) continue
+    sources.push(session.source)
+    for (const id of session.ids) sessionIds.add(id)
+  }
+  return { sources, sessionIds }
+}
+
+function createParser(source: SessionSource, seenKeys: Set<string>, unifiedLogPath: string, agentHostIds: Set<string>): SessionParser {
   return {
     async *parse(): AsyncGenerator<ParsedProviderCall> {
       const dir = dirname(source.path)
       const summary = await readJson<GrokSummary>(join(dir, 'summary.json'))
       if (!summary) return
+      const sessionId = summary.info?.id ?? basename(dir)
+      if (agentHostIds.has(sessionId) || agentHostIds.has(basename(dir))) return
       const logged = await loggedSessionIds(unifiedLogPath)
-      if (logged.has(summary.info?.id ?? basename(dir)) || logged.has(basename(dir))) return
+      if (logged.has(sessionId) || logged.has(basename(dir))) return
       const updates = await readSessionFile(source.path)
       if (updates === null) return
 
@@ -395,7 +681,6 @@ function createParser(source: SessionSource, seenKeys: Set<string>, unifiedLogPa
       if (!hasPositiveTotals(parsed.usage)) return
 
       const timestamp = summary.updated_at ?? summary.last_active_at ?? summary.created_at ?? ''
-      const sessionId = summary.info?.id ?? basename(dir)
 
       // Multi-model attribution is deliberately out of scope: modelUsage may
       // help choose a priced attribution id, but top-level totals remain the
@@ -523,7 +808,7 @@ async function readSessionDirInfo(dir: string | undefined) {
   }
 }
 
-function createUnifiedLogParser(source: SessionSource, seenKeys: Set<string>, sessionsDir: string): SessionParser {
+function createUnifiedLogParser(source: SessionSource, seenKeys: Set<string>, sessionsDir: string, agentHostIds: Set<string>): SessionParser {
   return {
     async *parse(): AsyncGenerator<ParsedProviderCall> {
       const models = new Map<string, string>()
@@ -560,6 +845,7 @@ function createUnifiedLogParser(source: SessionSource, seenKeys: Set<string>, se
         }
         const usage = inferenceUsage(record)
         if (!usage) continue
+        if (agentHostIds.has(usage.sid)) continue
         const { prompt, cached, completion, reasoning } = usage
 
         const deduplicationKey = `grok:unified:${sid}:${usage.ts}:${String(ctx['loop_index'] ?? 1)}`
@@ -603,7 +889,7 @@ function createUnifiedLogParser(source: SessionSource, seenKeys: Set<string>, se
   }
 }
 
-async function discoverSessions(sessionsDir: string): Promise<SessionSource[]> {
+async function discoverSessions(sessionsDir: string, skipIds?: Set<string>): Promise<SessionSource[]> {
   const sources: SessionSource[] = []
 
   let cwdDirs: string[]
@@ -630,6 +916,8 @@ async function discoverSessions(sessionsDir: string): Promise<SessionSource[]> {
     if (!sessionStat?.isDirectory()) return null
     const summary = await readJson<GrokSummary>(join(sessionPath, 'summary.json'))
     if (!summary) return null
+    const sessionId = summary.info?.id ?? basename(sessionPath)
+    if (skipIds?.has(sessionId) || skipIds?.has(basename(sessionPath))) return null
     const cwd = summary.info?.cwd ?? safeDecode(cwdName)
     return { path: join(sessionPath, 'updates.jsonl'), project: basename(cwd), provider: 'grok' } as SessionSource
   })
@@ -641,14 +929,21 @@ async function discoverSessions(sessionsDir: string): Promise<SessionSource[]> {
 
 export function createGrokProvider(sessionsDir?: string): Provider {
   const dir = sessionsDir ?? defaultSessionsDir()
-  const unifiedLogPath = join(dirname(dir), 'logs', 'unified.jsonl')
+  const grokHome = dirname(dir)
+  const unifiedLogPath = join(grokHome, 'logs', 'unified.jsonl')
+  const agentHostDir = join(grokHome, 'agent-host', 'sessions')
+  let agentHostIds = new Set<string>()
 
   return {
     name: 'grok',
     displayName: 'Grok Build',
 
     async probeRoots(): Promise<ProbeRoot[]> {
-      return [{ path: dir, label: 'sessions' }, { path: unifiedLogPath, label: 'unified log' }]
+      return [
+        { path: dir, label: 'sessions' },
+        { path: agentHostDir, label: 'agent-host sessions' },
+        { path: unifiedLogPath, label: 'unified log' },
+      ]
     },
 
     modelDisplayName(model: string): string {
@@ -661,7 +956,9 @@ export function createGrokProvider(sessionsDir?: string): Provider {
     },
 
     async discoverSessions(): Promise<SessionSource[]> {
-      const sources = await discoverSessions(dir)
+      const agentHost = await discoverAgentHostSessions(agentHostDir)
+      agentHostIds = agentHost.sessionIds
+      const sources = [...agentHost.sources, ...await discoverSessions(dir, agentHostIds)]
       if (await stat(unifiedLogPath).catch(() => null)) {
         sources.push({ path: unifiedLogPath, project: 'grok', provider: 'grok' })
       }
@@ -669,8 +966,9 @@ export function createGrokProvider(sessionsDir?: string): Provider {
     },
 
     createSessionParser(source: SessionSource, seenKeys: Set<string>): SessionParser {
-      if (source.path === unifiedLogPath) return createUnifiedLogParser(source, seenKeys, dir)
-      return createParser(source, seenKeys, unifiedLogPath)
+      if (source.path === unifiedLogPath) return createUnifiedLogParser(source, seenKeys, dir, agentHostIds)
+      if (basename(source.path) === 'usage.json') return createAgentHostParser(source, seenKeys)
+      return createParser(source, seenKeys, unifiedLogPath, agentHostIds)
     },
   }
 }

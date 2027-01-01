@@ -1,0 +1,11 @@
+{
+  "createdAtMs": 1798722000000,
+  "isArchived": false,
+  "latestRootBlobIdHex": "mmm",
+  "origin": "cli",
+  "schemaVersion": 1,
+  "sessionId": "019edf9c-0000-7000-8000-00000000b004",
+  "title": "Multi-model turn",
+  "updatedAtMs": 1798722000000,
+  "workspacePaths": ["/Users/test/multi-project"]
+}

@@ -1,0 +1,43 @@
+{
+  "sessionId": "019edf9c-0000-7000-8000-00000000b003",
+  "updatedAt": "2026-12-31T12:00:00.000000000+00:00",
+  "session": {
+    "inputTokens": 0,
+    "outputTokens": 0,
+    "cachedReadTokens": 0,
+    "cacheCreationTokens": 0,
+    "reasoningTokens": 0,
+    "totalTokens": 0,
+    "modelCalls": 0,
+    "turnCount": 1,
+    "primaryModelId": "default",
+    "modelUsage": {}
+  },
+  "turns": [
+    {
+      "turnNumber": 1,
+      "endedAt": "2026-12-31T12:00:00.000000000+00:00",
+      "turnId": "turn-zero-1",
+      "inputTokens": 0,
+      "outputTokens": 0,
+      "cachedReadTokens": 0,
+      "cacheCreationTokens": 0,
+      "reasoningTokens": 0,
+      "totalTokens": 0,
+      "modelCalls": 0,
+      "turnCount": 1,
+      "primaryModelId": "default",
+      "modelUsage": {
+        "default": {
+          "inputTokens": 0,
+          "outputTokens": 0,
+          "cachedReadTokens": 0,
+          "cacheCreationTokens": 0,
+          "reasoningTokens": 0,
+          "totalTokens": 0,
+          "modelCalls": 0
+        }
+      }
+    }
+  ]
+}

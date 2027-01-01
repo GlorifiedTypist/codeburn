@@ -1,0 +1,5 @@
+{
+  "primaryModelId": "grok-build",
+  "modelsUsed": ["grok-build"],
+  "toolsUsed": ["read_file"]
+}
